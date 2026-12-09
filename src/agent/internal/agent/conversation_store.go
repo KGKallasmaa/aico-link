@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -54,7 +55,7 @@ type conversationStore struct {
 	active            map[string]string
 	completed         map[string]string
 	firstReplies      map[string]string
-	lastReplies       map[string]string
+	segments          map[string][]string
 	ignored           map[string]struct{}
 	checkpoints       map[string]time.Time
 	webDeliveries     map[string]struct{}
@@ -72,7 +73,7 @@ func newConversationStore(path string, onError func(error)) *conversationStore {
 		checkpoints: make(map[string]time.Time), subscribers: make(map[chan conversationUpdate]struct{}), onError: onError,
 		firstRevisions: make(map[string]uint64),
 		firstReplies:   make(map[string]string),
-		lastReplies:    make(map[string]string),
+		segments:       make(map[string][]string),
 		directorySyncs: make(map[string]struct{}),
 		syncDirectory:  syncConversationDirectory,
 	}
@@ -175,11 +176,8 @@ func (s *conversationStore) load() error {
 }
 
 func (s *conversationStore) put(message ConversationMessage) {
-	if message.Type == "assistant" && message.RequestID != "" {
-		if s.firstReplies[message.RequestID] == "" {
-			s.firstReplies[message.RequestID] = message.ID
-		}
-		s.lastReplies[message.RequestID] = message.ID
+	if message.Type == "assistant" && message.RequestID != "" && s.firstReplies[message.RequestID] == "" {
+		s.firstReplies[message.RequestID] = message.ID
 	}
 	if index, ok := s.indices[message.ID]; ok {
 		s.messages[index] = message
@@ -473,12 +471,19 @@ func (s *conversationStore) draft(requestID string, source string) ConversationM
 	delete(s.completed, requestID)
 	message := ConversationMessage{ID: uuid.NewString(), Message: Message{Type: "assistant", RequestID: requestID, Source: source, Status: "streaming", Timestamp: time.Now().UTC()}}
 	s.active[requestID] = message.ID
+	if ids, tracked := s.segments[requestID]; tracked {
+		s.segments[requestID] = append(ids, message.ID)
+	}
 	return message
 }
 
 func (s *conversationStore) appendMessage(message Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.appendLocked(message)
+}
+
+func (s *conversationStore) appendLocked(message Message) {
 	requestID := message.RequestID
 	if requestID == "" {
 		requestID = message.EpisodeID
@@ -575,27 +580,100 @@ func mergeReplyMetadata(row *ConversationMessage, message Message) {
 	}
 }
 
+// beginReply starts recording the reply rows of a realtime chat turn for
+// settleReply. forgetReply drops them when the turn ends without settling.
+func (s *conversationStore) beginReply(requestID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.segments[requestID] = nil
+}
+
+func (s *conversationStore) forgetReply(requestID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.segments, requestID)
+}
+
 // settleReply ends a realtime chat turn. The semantic stream has already
-// presented its reply segment by segment, split at tool calls, while the
-// message carries the whole turn's text, so it only completes the latest
-// segment's metadata. A turn the stream did not present gets the message as
-// its row.
+// presented the reply segment by segment, split at tool calls, while the
+// message carries the whole turn's text. The segments stay as they are and the
+// last one takes the message's metadata. Text the stream did not present
+// becomes the turn's final segment, and a turn the stream never presented
+// gets the message as its row.
 func (s *conversationStore) settleReply(message Message) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	requestID := message.RequestID
-	index, presented := s.indices[s.lastReplies[requestID]]
-	if requestID == "" || !presented || s.active[requestID] != "" {
-		s.mu.Unlock()
-		s.appendMessage(message)
+	var rows []ConversationMessage
+	for _, id := range s.segments[requestID] {
+		if index, ok := s.indices[id]; ok {
+			rows = append(rows, s.messages[index])
+		}
+	}
+	// The turn ends here, so a later request reusing its ID starts clean.
+	delete(s.segments, requestID)
+	if requestID == "" || len(rows) == 0 {
+		s.appendLocked(message)
 		return
 	}
-	defer s.mu.Unlock()
 	if _, ignored := s.ignored[requestID]; ignored {
 		return
 	}
-	row := s.messages[index]
-	mergeReplyMetadata(&row, message)
-	s.publish(row, true)
+	last := rows[len(rows)-1]
+	open := s.active[requestID] == last.ID
+	var presented strings.Builder
+	for _, row := range rows {
+		if !open || row.ID != last.ID {
+			presented.WriteString(row.Content)
+		}
+	}
+	tail, covered := unpresentedTail(message.Content, presented.String())
+	switch {
+	case open:
+		// A segment still streaming ends with the rest of the turn's text, so
+		// a late final for it matches instead of adding another row.
+		if covered && strings.HasPrefix(stripSpace(tail), stripSpace(last.Content)) {
+			last.Content = tail
+		}
+	case covered && tail != "":
+		last = ConversationMessage{ID: uuid.NewString(), Message: Message{Type: "assistant", RequestID: requestID, Content: tail, Timestamp: message.Timestamp}}
+	}
+	mergeReplyMetadata(&last, message)
+	last.Status = ""
+	s.publish(last, true)
+	delete(s.active, requestID)
+	s.completed[requestID] = last.ID
+}
+
+// unpresentedTail returns the part of full that follows presented, ignoring
+// whitespace, which providers place differently between segments. It reports
+// false when full does not begin with presented; the presented segments then
+// remain the reply as shown.
+func unpresentedTail(full, presented string) (string, bool) {
+	want := []rune(stripSpace(presented))
+	matched := 0
+	for i, r := range full {
+		if matched == len(want) {
+			return strings.TrimSpace(full[i:]), true
+		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if r != want[matched] {
+			return "", false
+		}
+		matched++
+	}
+	return "", matched == len(want)
+}
+
+func stripSpace(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func eventString(payload map[string]json.RawMessage, names ...string) string {

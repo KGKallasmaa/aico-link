@@ -36,6 +36,7 @@ func (s *Server) handleRealtimeChatAsync(w http.ResponseWriter, req ChatRequest,
 		http.Error(w, "request_id already in use", http.StatusConflict)
 		return
 	}
+	s.rawConversation().beginReply(requestID)
 	s.publishMessage(userMsg)
 	if s.liveActivity != nil {
 		s.liveActivity.StartTask(requestID, input.InputText, s.liveActivityPhoneID(req))
@@ -48,6 +49,7 @@ func (s *Server) handleRealtimeChatAsync(w http.ResponseWriter, req ChatRequest,
 	handler := s.realtimeChatHandlerSnapshot()
 	go func() {
 		defer s.unregisterActiveRun(requestID)
+		defer s.rawConversation().forgetReply(requestID)
 		defer func() {
 			time.AfterFunc(60*time.Second, func() {
 				s.pendingResultsMu.Lock()
@@ -163,7 +165,9 @@ func (s *Server) handleRealtimeChatStream(w http.ResponseWriter, r *http.Request
 		http.Error(w, "request_id already in use", http.StatusConflict)
 		return
 	}
+	s.rawConversation().beginReply(req.RequestID)
 	defer func() {
+		s.rawConversation().forgetReply(req.RequestID)
 		s.unregisterActiveRun(req.RequestID)
 		cancel()
 	}()
