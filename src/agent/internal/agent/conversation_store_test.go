@@ -343,11 +343,16 @@ func TestRawConversationRealtimeChatSettlesPresentedSegments(t *testing.T) {
 				t.Fatalf("settled row=%+v", last)
 			}
 
-			// A later turn reusing the request ID gets its own reply row.
-			store.beginReply("run")
-			store.settleReply(Message{Type: "assistant", RequestID: "run", EpisodeID: "next", Content: "Again."})
-			if next := store.messages[len(store.messages)-1]; next.Content != "Again." || next.EpisodeID != "next" {
-				t.Fatalf("reused request row=%+v", next)
+			// Later turns reusing the request ID get their own reply rows, even
+			// when they settle the same text.
+			for _, episode := range []string{"next", "again"} {
+				count, previous := len(store.messages), store.messages[len(store.messages)-1].ID
+				store.beginReply("run")
+				store.settleReply(Message{Type: "assistant", RequestID: "run", EpisodeID: episode, Content: "Again."})
+				next := store.messages[len(store.messages)-1]
+				if len(store.messages) != count+1 || next.ID == previous || next.Content != "Again." || next.EpisodeID != episode {
+					t.Fatalf("reused request rows=%d row=%+v", len(store.messages), next)
+				}
 			}
 		})
 	}

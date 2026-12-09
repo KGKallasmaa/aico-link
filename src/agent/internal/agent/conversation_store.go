@@ -582,10 +582,12 @@ func mergeReplyMetadata(row *ConversationMessage, message Message) {
 
 // beginReply starts recording the reply rows of a realtime chat turn for
 // settleReply. forgetReply drops them when the turn ends without settling.
+// A reused request ID must not match the previous turn's completed reply.
 func (s *conversationStore) beginReply(requestID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.segments[requestID] = nil
+	delete(s.completed, requestID)
 }
 
 func (s *conversationStore) forgetReply(requestID string) {
