@@ -71,7 +71,7 @@ func (s *Server) handleRealtimeChatAsync(w http.ResponseWriter, req ChatRequest,
 				ReasoningContent: event.ReasoningContent,
 				Timestamp:        time.Now(),
 			}
-			if normalized, ok := s.publishMessage(assistant); ok {
+			if normalized, ok := s.publishSettledReply(assistant); ok {
 				pending.mu.Lock()
 				pending.history = append(pending.history, normalized)
 				pending.messages = append(pending.messages, normalized)
@@ -246,7 +246,7 @@ func (s *Server) handleRealtimeChatStream(w http.ResponseWriter, r *http.Request
 					ReasoningContent: reasoningContent,
 					Timestamp:        time.Now(),
 				}
-				if normalized, ok := s.publishMessage(assistant); ok {
+				if normalized, ok := s.publishSettledReply(assistant); ok {
 					history := s.webHistoryTurnSnapshot()
 					finishTask(true, normalized.Content)
 					stream.Write(ChatStreamEvent{Type: "done", RequestID: req.RequestID, EpisodeID: episodeID, Response: normalized.Content, History: history})

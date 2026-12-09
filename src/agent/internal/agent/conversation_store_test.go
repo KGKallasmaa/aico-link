@@ -293,6 +293,48 @@ func TestRawConversationRealtimeToolsCloseThePrecedingSegment(t *testing.T) {
 	}
 }
 
+func TestRawConversationRealtimeChatSettlesPresentedSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		segments []string
+		want     []string
+	}{
+		{"split by a tool call", []string{"Checking.", "It is sunny."}, []string{"Checking.", "", "", "It is sunny."}},
+		{"single segment", []string{"It is sunny."}, []string{"It is sunny."}},
+		{"nothing presented", nil, []string{"Checking.It is sunny."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestConversationStore(t, "", nil)
+			emit := func(kind stream.EventKind, text string) {
+				event := conversationEvent(kind, text)
+				event.Origin, event.CallID = "realtimevoice", "call"
+				event.Payload = map[string]string{"Text": text, "Name": "weather"}
+				store.observe(event)
+			}
+			for i, segment := range tc.segments {
+				if i > 0 {
+					emit(stream.EventToolCallReady, "")
+					emit(stream.EventToolCompleted, "")
+				}
+				emit(stream.EventTextDelta, segment)
+				emit(stream.EventTextFinal, segment)
+			}
+			store.settleReply(Message{Type: "assistant", RequestID: "run", EpisodeID: "episode", Content: "Checking.It is sunny."})
+			var got []string
+			for _, message := range store.messages {
+				got = append(got, message.Content)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("rows=%q, want %q", got, tc.want)
+			}
+			last := store.messages[len(store.messages)-1]
+			if last.EpisodeID != "episode" || last.Status != "" {
+				t.Fatalf("settled row=%+v", last)
+			}
+		})
+	}
+}
+
 func TestRawConversationCheckpointsSurviveRestartWithoutReorderingConcurrentReplies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "messages.jsonl")
 	store := newTestConversationStore(t, path, func(err error) { t.Fatal(err) })

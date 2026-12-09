@@ -4581,12 +4581,22 @@ func (s *Server) publishMessage(message Message) (Message, bool) {
 	if message.Type == "episode_status" {
 		s.rawConversation().appendMessage(message)
 	}
+	return s.publishTo(message, s.rawConversation().appendMessage)
+}
+
+// publishSettledReply publishes the final reply of a realtime chat turn,
+// whose segments the conversation already shows.
+func (s *Server) publishSettledReply(message Message) (Message, bool) {
+	return s.publishTo(message, s.rawConversation().settleReply)
+}
+
+func (s *Server) publishTo(message Message, record func(Message)) (Message, bool) {
 	message, ok := normalizePublicMessage(message)
 	if !ok {
 		return Message{}, false
 	}
 	message = s.withToolLabel(message)
-	s.rawConversation().appendMessage(message)
+	record(message)
 	s.noteUserTurn(message)
 	// Streaming reasoning is delivered through the request's NDJSON/polling
 	// channel. It is not persisted and should not cause every SSE subscriber to

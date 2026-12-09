@@ -54,6 +54,7 @@ type conversationStore struct {
 	active            map[string]string
 	completed         map[string]string
 	firstReplies      map[string]string
+	lastReplies       map[string]string
 	ignored           map[string]struct{}
 	checkpoints       map[string]time.Time
 	webDeliveries     map[string]struct{}
@@ -71,6 +72,7 @@ func newConversationStore(path string, onError func(error)) *conversationStore {
 		checkpoints: make(map[string]time.Time), subscribers: make(map[chan conversationUpdate]struct{}), onError: onError,
 		firstRevisions: make(map[string]uint64),
 		firstReplies:   make(map[string]string),
+		lastReplies:    make(map[string]string),
 		directorySyncs: make(map[string]struct{}),
 		syncDirectory:  syncConversationDirectory,
 	}
@@ -173,8 +175,11 @@ func (s *conversationStore) load() error {
 }
 
 func (s *conversationStore) put(message ConversationMessage) {
-	if message.Type == "assistant" && message.RequestID != "" && s.firstReplies[message.RequestID] == "" {
-		s.firstReplies[message.RequestID] = message.ID
+	if message.Type == "assistant" && message.RequestID != "" {
+		if s.firstReplies[message.RequestID] == "" {
+			s.firstReplies[message.RequestID] = message.ID
+		}
+		s.lastReplies[message.RequestID] = message.ID
 	}
 	if index, ok := s.indices[message.ID]; ok {
 		s.messages[index] = message
@@ -501,28 +506,7 @@ func (s *conversationStore) appendMessage(message Message) {
 		if message.Content != "" && (draft.Content == "" || strings.TrimSpace(draft.Content) != strings.TrimSpace(message.Content)) {
 			draft.Content = message.Content
 		}
-		if message.ReasoningContent != "" {
-			draft.ReasoningContent = message.ReasoningContent
-		}
-		if message.Source != "" {
-			draft.Source = message.Source
-		}
-		if message.EpisodeID != "" {
-			draft.EpisodeID = message.EpisodeID
-		}
-		if message.Role != "" {
-			draft.Role = message.Role
-		}
-		draft.SpeechEligible = draft.SpeechEligible || message.SpeechEligible
-		if message.Usage != nil {
-			draft.Usage = message.Usage
-		}
-		if message.AudioFile != "" {
-			draft.AudioFile, draft.AudioDurationMs = message.AudioFile, message.AudioDurationMs
-		}
-		if message.Attachments != nil {
-			draft.Attachments = message.Attachments
-		}
+		mergeReplyMetadata(&draft, message)
 		draft.Status = message.Status
 		s.publish(draft, message.Status != "streaming")
 		if message.Status != "streaming" {
@@ -563,6 +547,55 @@ func (s *conversationStore) appendMessage(message Message) {
 		}
 	}
 	s.publish(ConversationMessage{ID: id, Message: message}, true)
+}
+
+// mergeReplyMetadata copies a completed reply's metadata onto its row.
+func mergeReplyMetadata(row *ConversationMessage, message Message) {
+	if message.ReasoningContent != "" {
+		row.ReasoningContent = message.ReasoningContent
+	}
+	if message.Source != "" {
+		row.Source = message.Source
+	}
+	if message.EpisodeID != "" {
+		row.EpisodeID = message.EpisodeID
+	}
+	if message.Role != "" {
+		row.Role = message.Role
+	}
+	row.SpeechEligible = row.SpeechEligible || message.SpeechEligible
+	if message.Usage != nil {
+		row.Usage = message.Usage
+	}
+	if message.AudioFile != "" {
+		row.AudioFile, row.AudioDurationMs = message.AudioFile, message.AudioDurationMs
+	}
+	if message.Attachments != nil {
+		row.Attachments = message.Attachments
+	}
+}
+
+// settleReply ends a realtime chat turn. The semantic stream has already
+// presented its reply segment by segment, split at tool calls, while the
+// message carries the whole turn's text, so it only completes the latest
+// segment's metadata. A turn the stream did not present gets the message as
+// its row.
+func (s *conversationStore) settleReply(message Message) {
+	s.mu.Lock()
+	requestID := message.RequestID
+	index, presented := s.indices[s.lastReplies[requestID]]
+	if requestID == "" || !presented || s.active[requestID] != "" {
+		s.mu.Unlock()
+		s.appendMessage(message)
+		return
+	}
+	defer s.mu.Unlock()
+	if _, ignored := s.ignored[requestID]; ignored {
+		return
+	}
+	row := s.messages[index]
+	mergeReplyMetadata(&row, message)
+	s.publish(row, true)
 }
 
 func eventString(payload map[string]json.RawMessage, names ...string) string {

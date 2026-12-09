@@ -226,6 +226,7 @@ func (s *conversationStore) reset() error {
 	s.active = make(map[string]string)
 	s.completed = make(map[string]string)
 	s.firstReplies = make(map[string]string)
+	s.lastReplies = make(map[string]string)
 	s.webUnstarted = nil
 	s.checkpoints = make(map[string]time.Time)
 	for channel := range s.subscribers {
