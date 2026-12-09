@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"aico-agent/internal/agent/agentpath"
 	"aico-agent/internal/agent/messages"
+	"aico-agent/internal/stream"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -330,14 +332,24 @@ func TestRealtimeChatStreamCancelKeepsCanceledState(t *testing.T) {
 func TestRealtimeChatResultServesTheRequestTurn(t *testing.T) {
 	server := newHistoryPageTestServer(t, 1)
 	server.pendingResults = map[string]*chatPendingResult{}
+	const requestID = "realtime-1"
 	server.SetRealtimeChatHandler(func(context.Context, RealtimeChatRequest) (<-chan RealtimeChatEvent, error) {
+		// The semantic stream presents the reply in two segments around a
+		// tool call before the turn completes with the whole text.
+		for _, item := range []struct {
+			kind stream.EventKind
+			text string
+		}{{stream.EventTextFinal, "realtime "}, {stream.EventToolCallReady, ""}, {stream.EventTextFinal, "answer"}} {
+			event := conversationEvent(item.kind, item.text)
+			event.TurnID, event.Origin, event.CallID = requestID, "realtimevoice", "call"
+			server.rawConversation().observe(event)
+		}
 		events := make(chan RealtimeChatEvent, 1)
 		events <- RealtimeChatEvent{Type: RealtimeChatEventDone, Response: "realtime answer"}
 		close(events)
 		return events, nil
 	})
 
-	const requestID = "realtime-1"
 	server.handleRealtimeChatAsync(httptest.NewRecorder(), ChatRequest{RequestID: requestID}, TurnInput{InputText: "realtime question"})
 
 	var resp ChatResultResponse
@@ -355,5 +367,14 @@ func TestRealtimeChatResultServesTheRequestTurn(t *testing.T) {
 	}
 	if resp.Status != "complete" || resp.Response != "realtime answer" || len(resp.History) != 2 || resp.History[0].Content != "realtime question" {
 		t.Fatalf("realtime chat result = %+v, want the request's own turn", resp)
+	}
+	var replies []string
+	for _, message := range rawPage(t, server, "").Messages {
+		if message.Type == "assistant" {
+			replies = append(replies, message.Content)
+		}
+	}
+	if !reflect.DeepEqual(replies, []string{"realtime ", "answer"}) {
+		t.Fatalf("conversation replies = %q, want the presented segments only", replies)
 	}
 }

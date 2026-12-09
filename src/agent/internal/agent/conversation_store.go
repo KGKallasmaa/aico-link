@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 
@@ -598,84 +597,32 @@ func (s *conversationStore) forgetReply(requestID string) {
 
 // settleReply ends a realtime chat turn. The semantic stream has already
 // presented the reply segment by segment, split at tool calls, while the
-// message carries the whole turn's text. The segments stay as they are and the
-// last one takes the message's metadata. Text the stream did not present
-// becomes the turn's final segment, and a turn the stream never presented
-// gets the message as its row.
+// message carries the whole turn's text. The segments stay as shown and the
+// latest one takes the message's metadata; only a turn the stream never
+// presented gets the message as its row.
 func (s *conversationStore) settleReply(message Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	requestID := message.RequestID
-	var rows []ConversationMessage
-	for _, id := range s.segments[requestID] {
-		if index, ok := s.indices[id]; ok {
-			rows = append(rows, s.messages[index])
-		}
-	}
+	ids := s.segments[requestID]
 	// The turn ends here, so a later request reusing its ID starts clean.
 	delete(s.segments, requestID)
-	if requestID == "" || len(rows) == 0 {
+	index, presented := 0, false
+	for i := len(ids) - 1; i >= 0 && !presented; i-- {
+		index, presented = s.indices[ids[i]]
+	}
+	if requestID == "" || !presented {
 		s.appendLocked(message)
 		return
 	}
 	if _, ignored := s.ignored[requestID]; ignored {
 		return
 	}
-	last := rows[len(rows)-1]
-	open := s.active[requestID] == last.ID
-	var presented strings.Builder
-	for _, row := range rows {
-		if !open || row.ID != last.ID {
-			presented.WriteString(row.Content)
-		}
-	}
-	tail, covered := unpresentedTail(message.Content, presented.String())
-	switch {
-	case open:
-		// A segment still streaming ends with the rest of the turn's text, so
-		// a late final for it matches instead of adding another row.
-		if covered && strings.HasPrefix(stripSpace(tail), stripSpace(last.Content)) {
-			last.Content = tail
-		}
-	case covered && tail != "":
-		last = ConversationMessage{ID: uuid.NewString(), Message: Message{Type: "assistant", RequestID: requestID, Content: tail, Timestamp: message.Timestamp}}
-	}
-	mergeReplyMetadata(&last, message)
-	last.Status = ""
-	s.publish(last, true)
-	delete(s.active, requestID)
-	s.completed[requestID] = last.ID
-}
-
-// unpresentedTail returns the part of full that follows presented, ignoring
-// whitespace, which providers place differently between segments. It reports
-// false when full does not begin with presented; the presented segments then
-// remain the reply as shown.
-func unpresentedTail(full, presented string) (string, bool) {
-	want := []rune(stripSpace(presented))
-	matched := 0
-	for i, r := range full {
-		if matched == len(want) {
-			return strings.TrimSpace(full[i:]), true
-		}
-		if unicode.IsSpace(r) {
-			continue
-		}
-		if r != want[matched] {
-			return "", false
-		}
-		matched++
-	}
-	return "", matched == len(want)
-}
-
-func stripSpace(text string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return -1
-		}
-		return r
-	}, text)
+	// A segment still streaming keeps its draft state, so the rest of its
+	// text and its final complete the same row.
+	row := s.messages[index]
+	mergeReplyMetadata(&row, message)
+	s.publish(row, row.Status != "streaming")
 }
 
 func eventString(payload map[string]json.RawMessage, names ...string) string {

@@ -298,14 +298,14 @@ func TestRawConversationRealtimeChatSettlesPresentedSegments(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		segments []string // a segment ending in "~" is still streaming
+		late     string   // its text the stream delivers after the turn settles
 		want     []string
 	}{
-		{"split by a tool call", []string{"Checking.", "It is sunny."}, []string{"Checking.", "", "", "It is sunny."}},
-		{"single segment", []string{turn}, []string{turn}},
-		{"nothing presented", nil, []string{turn}},
-		{"tail never presented", []string{"Checking.", ""}, []string{"Checking.", "", "", "It is sunny."}},
-		{"last segment still streaming", []string{"Checking.", "It is sun~"}, []string{"Checking.", "", "", "It is sunny."}},
-		{"stream differs from the turn", []string{"Let me check.", "Sunny."}, []string{"Let me check.", "", "", "Sunny."}},
+		{"split by a tool call", []string{"Checking.", "It is sunny."}, "", []string{"Checking.", "", "", "It is sunny."}},
+		{"single segment", []string{turn}, "", []string{turn}},
+		{"nothing presented", nil, "", []string{turn}},
+		{"last segment still streaming", []string{"Checking.", "It is sun~"}, "ny.", []string{"Checking.", "", "", "It is sunny."}},
+		{"stream differs from the turn", []string{"Let me check.", "Sunny."}, "", []string{"Let me check.", "", "", "Sunny."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestConversationStore(t, "", nil)
@@ -323,13 +323,16 @@ func TestRawConversationRealtimeChatSettlesPresentedSegments(t *testing.T) {
 				}
 				if text, streaming := strings.CutSuffix(segment, "~"); streaming {
 					emit(stream.EventTextDelta, text)
-				} else if segment != "" {
+				} else {
 					emit(stream.EventTextDelta, segment)
 					emit(stream.EventTextFinal, segment)
 				}
 			}
 			store.settleReply(Message{Type: "assistant", RequestID: "run", EpisodeID: "episode", Content: turn})
-			// A late final for the last segment completes it in place.
+			// Late text and a late final for the last segment complete it in place.
+			if tc.late != "" {
+				emit(stream.EventTextDelta, tc.late)
+			}
 			emit(stream.EventTextFinal, tc.want[len(tc.want)-1])
 			var got []string
 			for _, message := range store.messages {
